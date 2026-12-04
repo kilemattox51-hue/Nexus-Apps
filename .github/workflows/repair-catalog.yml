@@ -23,6 +23,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python -m pip install --disable-pip-version-check Pillow CairoSVG
+          python -m py_compile backend/catalog-audit.py backend/catalog-repair.py
           python backend/catalog-repair.py
       - name: Publish validated catalog cleanup
         run: |
