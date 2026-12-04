@@ -85,7 +85,7 @@ def classify(url,osname):
         except urllib.error.HTTPError as e:return result('broken' if e.code in (404,410) else 'uncertain','HTTP '+str(e.code))
         except Exception as e:return result('uncertain',str(e))
     if host=='github.com' and re.search(r'/(?:archive|zipball|tarball)/',p.path):return result('broken','source archive, not installer')
-    if host=='github.com' and re.search(r'/releases/(?:tag/[^/]+/?|latest/?|),p.path):return result('broken','release webpage, not package')
+    if host=='github.com' and re.search(r'/releases/(?:tag/[^/]+/?|latest/?|)$',p.path):return result('broken','release webpage, not package')
     for attempt in range(2):
         try:
             _,final,h,b=get(url,65536,True)
