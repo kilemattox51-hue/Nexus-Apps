@@ -4,6 +4,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/repair-catalog.yml'
+      - 'backend/catalog-repair.py'
+      - 'backend/catalog-audit.py'
   workflow_dispatch:
 permissions:
   contents: write
