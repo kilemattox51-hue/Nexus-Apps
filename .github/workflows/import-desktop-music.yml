@@ -1,0 +1,107 @@
+name: Import desktop music applications
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/import-desktop-music.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: nexus-desktop-music-import
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create validated desktop catalog archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check Pillow
+          python - <<'PY'
+          import json, urllib.request, urllib.parse, io, pathlib, zipfile, os, base64, time
+          from PIL import Image
+          apps = json.loads("[[\"Power-Tab-Editor\",\"Power Tab Editor\",\"powertab/powertabeditor\",\"2.0.22\",\"source/icons/app_icon.png\",\"Guitar and bass tablature editor.\",{\"windows\":[\"powertabeditor-windows-2.0.22.exe\"],\"mac\":[\"powertabeditor-macos-2.0.22.dmg\"]}],[\"Giada\",\"Giada\",\"monocasual/giada\",\"1.6.0\",\"extras/giada-logo.png\",\"Live music looping, sampling and sequencing.\",{\"windows\":[\"giada-1.6.0-x86_64-windows.zip\"],\"mac\":[\"giada-1.6.0-arm64-macos.zip\"]}],[\"MilkyTracker\",\"MilkyTracker\",\"milkytracker/MilkyTracker\",\"v1.05.01\",\"resources/pictures/carton.ico\",\"Module music tracker and composer.\",{\"windows\":[\"milkytracker-1.05.01-win64.zip\"],\"mac\":[\"milkytracker-1.05.01-Universal.dmg\",\"milkytracker-1.05.01_mac_arm64.dmg\"],\"linux\":[\"Milkytracker-x86_64.AppImage\"]}],[\"Cardinal\",\"Cardinal\",\"DISTRHO/Cardinal\",\"26.02\",\"utils/distrho.ico\",\"Modular synthesis environment.\",{\"windows\":[\"Cardinal-win64-26.02-installer.exe\",\"Cardinal-win32-26.02-installer.exe\"],\"mac\":[\"Cardinal-macOS-universal-26.02.pkg\"],\"linux\":[\"Cardinal-linux-x86_64-26.02.tar.gz\"]}],[\"Zrythm\",\"Zrythm\",\"zrythm/zrythm\",\"v1.0.0\",\"data/windows/zrythm.ico\",\"Digital audio workstation; publisher-provided trial packages.\",{\"windows\":[\"zrythm-trial-1.0.0-ms-setup.exe\"],\"mac\":[\"zrythm-trial-1.0.0-osx-installer.zip\"]}]]")
+          def fetch(url):
+              headers = {'User-Agent':'NexusCatalog/1.0'}
+              if urllib.parse.urlparse(url).hostname == 'api.github.com':
+                  headers['Authorization']='Bearer '+os.environ['GH_TOKEN']
+              with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=30) as response:
+                  return response.read(32*1024*1024)
+          def api(url):
+              return json.loads(fetch(url))
+          def save(stem,metadata,icon):
+              path=pathlib.Path(stem+'.zip')
+              if path.exists(): return
+              out=io.BytesIO()
+              image=Image.open(io.BytesIO(icon))
+              image.load()
+              if min(image.size)<32: raise ValueError('Icon too small')
+              image.convert('RGBA').save(out,format='PNG',optimize=True)
+              temp=io.BytesIO()
+              with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                  z.writestr(stem+'/'+stem+'.json',json.dumps(metadata,indent=2,ensure_ascii=False)+'\n')
+                  z.writestr(stem+'/icon.png',out.getvalue())
+              with zipfile.ZipFile(temp) as z:
+                  assert z.testzip() is None
+                  assert z.namelist()==[stem+'/'+stem+'.json',stem+'/icon.png']
+                  Image.open(io.BytesIO(z.read(stem+'/icon.png'))).verify()
+              path.write_bytes(temp.getvalue())
+          failures=[]
+          for stem,name,repo,tag,iconpath,description,platforms in apps:
+              try:
+                  if pathlib.Path(stem+'.zip').exists(): continue
+                  base='https://api.github.com/repos/'+repo
+                  release=api(base+'/releases/latest')
+                  if release['tag_name']!=tag: raise ValueError('Release changed; verify new assets')
+                  assets={x['name']:x['browser_download_url'] for x in release['assets'] if x['size']>0}
+                  installer={osname:([assets[n] for n in names] if len(names)>1 else assets[names[0]]) for osname,names in platforms.items()}
+                  icon=base64.b64decode(api(base+'/contents/'+urllib.parse.quote(iconpath)+'?ref='+urllib.parse.quote(tag))['content'])
+                  history=api(base+'/releases?per_page=100')
+                  dates=sorted(x['published_at'][:10] for x in history if x.get('published_at') and not x['draft'])
+                  date=dates[0] if dates and len(history)<100 else 'Unknown'
+                  metadata={'id':stem.lower(),'name':name,'category':'Multimedia','version':tag.removeprefix('v'),'publisher':repo.split('/')[0],'description':description,'released':date,'releaseDateNote':'Earliest published GitHub release found; original launch may predate it.','users':'Early Access','size':'It Varies','icon':'icon.png','screenshots':['shot1.png','shot2.png'],'installer':installer}
+                  save(stem,metadata,icon)
+                  print('Created',stem)
+              except Exception as e:
+                  failures.append(name+': '+str(e))
+          # Retry Boomplay in supported regional App Stores.
+          try:
+              if not pathlib.Path('Boomplay.zip').exists():
+                  app=None
+                  for country in ('us','gb','ng','gh','ke','za'):
+                      try:
+                          result=api('https://itunes.apple.com/lookup?id=1437251983&entity=software&country='+country)
+                          app=next((x for x in result['results'] if x.get('trackId')==1437251983),None)
+                          if app: break
+                      except Exception: continue
+                  if not app: raise ValueError('No verified App Store metadata')
+                  icon_url=app.get('artworkUrl512') or app.get('artworkUrl100')
+                  if not icon_url or not urllib.parse.urlparse(icon_url).hostname.endswith('.mzstatic.com'): raise ValueError('Unexpected icon host')
+                  metadata={'id':'boomplay','name':'Boomplay','category':'Multimedia','version':app['version'],'publisher':app.get('sellerName') or app['artistName'],'description':'Music streaming and discovery.','released':app['releaseDate'][:10],'users':'Early Access','size':'It Varies','icon':'icon.png','screenshots':['shot1.png','shot2.png'],'installer':{'ios':app['trackViewUrl']}}
+                  save('Boomplay',metadata,fetch(icon_url))
+                  print('Created Boomplay')
+          except Exception as e:
+              failures.append('Boomplay: '+str(e))
+          print('Skipped:',failures)
+          if failures: pathlib.Path('/tmp/nexus-import-failed').write_text('\n'.join(failures))
+          PY
+      - name: Commit only validated ZIPs
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- '*.zip'
+          if ! git diff --cached --quiet; then
+            git commit -m 'Add desktop music production applications'
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+          if test -f /tmp/nexus-import-failed; then
+            cat /tmp/nexus-import-failed
+            exit 1
+          fi
