@@ -1,0 +1,86 @@
+name: Import mainstream music catalog (one-time)
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/import-mainstream-music.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: nexus-mainstream-music-import
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and validate catalog packages
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check Pillow
+          python - <<'PY'
+          import json, urllib.request, urllib.parse, io, pathlib, zipfile, time
+          from PIL import Image
+          entries = json.loads("[[\"Apple-Music\",\"Apple Music\",1108187390,\"com.apple.android.music\",\"Music streaming and personal music library.\"],[\"Apple-Music-Classical\",\"Apple Music Classical\",1598433714,\"com.apple.android.music.classical\",\"Classical music streaming and discovery.\"],[\"Amazon-Music\",\"Amazon Music\",510855668,\"com.amazon.mp3\",\"Music and podcast streaming.\"],[\"Pandora\",\"Pandora\",284035177,\"com.pandora.android\",\"Personalized music radio and on-demand streaming.\"],[\"Qobuz\",\"Qobuz\",946429340,\"com.qobuz.music\",\"High-resolution music streaming and editorial discovery.\"],[\"Bandcamp\",\"Bandcamp\",706408639,\"com.bandcamp.android\",\"Independent music discovery, purchases and playback.\"],[\"Audiomack\",\"Audiomack\",921765888,\"com.audiomack\",\"Music discovery and streaming.\"],[\"iHeartRadio\",\"iHeartRadio\",290638154,\"com.clearchannel.iheartradio.controller\",\"Live radio, music and podcasts.\"],[\"TuneIn-Radio\",\"TuneIn Radio\",418987775,\"tunein.player\",\"Live radio, music and podcasts.\"],[\"Shazam\",\"Shazam\",284993459,\"com.shazam.android\",\"Song identification and music discovery.\"],[\"SiriusXM\",\"SiriusXM\",317951436,\"com.sirius\",\"Satellite radio, music and live audio.\"],[\"Mixcloud\",\"Mixcloud\",401206431,\"\",\"DJ mixes, radio shows and music streaming.\"]]")
+          def fetch(url):
+              req = urllib.request.Request(url, headers={'User-Agent':'NexusCatalog/1.0'})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return response.read(16 * 1024 * 1024)
+          failures = []
+          for stem, name, app_id, android, description in entries:
+              path = pathlib.Path(stem + '.zip')
+              if path.exists():
+                  print('Already present:', path)
+                  continue
+              try:
+                  payload = json.loads(fetch('https://itunes.apple.com/lookup?' + urllib.parse.urlencode({'id':app_id,'country':'us','entity':'software'})))
+                  app = next(x for x in payload['results'] if x.get('trackId') == app_id)
+                  icon_url = app.get('artworkUrl512') or app.get('artworkUrl100')
+                  if not icon_url or urllib.parse.urlparse(icon_url).hostname.split('.')[-1] != 'com' or not urllib.parse.urlparse(icon_url).hostname.endswith('.mzstatic.com'):
+                      raise ValueError('Unexpected artwork host')
+                  image = Image.open(io.BytesIO(fetch(icon_url)))
+                  image.load()
+                  if min(image.size) < 100:
+                      raise ValueError('Icon too small')
+                  out = io.BytesIO()
+                  image.convert('RGBA').save(out, format='PNG', optimize=True)
+                  installer = {'ios': app['trackViewUrl']}
+                  if android:
+                      installer['android'] = 'https://play.google.com/store/apps/details?id=' + android
+                  metadata = {'id':stem.lower(),'name':name,'category':'Multimedia','version':app['version'],'publisher':app.get('sellerName') or app['artistName'],'description':description,'released':app['releaseDate'][:10],'users':'Early Access','size':'It Varies','icon':'icon.png','screenshots':['shot1.png','shot2.png'],'installer':installer}
+                  temp = io.BytesIO()
+                  with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                      z.writestr(stem+'/'+stem+'.json',json.dumps(metadata,indent=2,ensure_ascii=False)+'\n')
+                      z.writestr(stem+'/icon.png',out.getvalue())
+                  with zipfile.ZipFile(temp) as z:
+                      assert z.testzip() is None
+                      assert z.namelist() == [stem+'/'+stem+'.json',stem+'/icon.png']
+                      assert json.loads(z.read(stem+'/'+stem+'.json'))['installer']
+                      Image.open(io.BytesIO(z.read(stem+'/icon.png'))).verify()
+                  path.write_bytes(temp.getvalue())
+                  print('Created:',path)
+              except Exception as e:
+                  failures.append(name)
+                  print('Skipped:',name,str(e))
+              time.sleep(0.3)
+          print('Failed:',failures)
+          if failures:
+              pathlib.Path('/tmp/nexus-import-failed').write_text('\n'.join(failures))
+          PY
+      - name: Commit only new catalog ZIPs
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- Apple-Music.zip Apple-Music-Classical.zip Amazon-Music.zip Pandora.zip Qobuz.zip Bandcamp.zip Audiomack.zip iHeartRadio.zip TuneIn-Radio.zip Shazam.zip SiriusXM.zip Mixcloud.zip 2>/dev/null || git add -- '*.zip'
+          if ! git diff --cached --quiet; then
+            git commit -m 'Add verified mainstream music apps'
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+          if test -f /tmp/nexus-import-failed; then
+            cat /tmp/nexus-import-failed
+            exit 1
+          fi
