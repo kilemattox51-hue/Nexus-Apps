@@ -1,0 +1,65 @@
+name: Extend Windows music installer coverage
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/extend-music-windows.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate publisher URLs and update ZIPs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, pathlib, urllib.request, urllib.parse, zipfile, io, concurrent.futures
+          entries=json.loads("[[\"VLC\",\"3.0.24\",[\"https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.msi\",\"https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.exe\"]],[\"foobar2000\",\"2.26.3\",[\"https://www.foobar2000.org/files/foobar2000-x64_v2.26.3.exe\"]],[\"Qobuz\",\"8.2.0-b033\",[\"https://desktop.qobuz.com/releases/win32/x64/windows7_8_10/8.2.0-b033/Qobuz_Installer.exe\"]],[\"Plexamp\",\"4.50.20\",[\"https://plexamp.plex.tv/desktop/Plexamp-4.50.20-x86_64-setup.exe\"]],[\"Moises\",\"2.4.0\",[\"https://download.todesktop.com/220410vabqjud82/Moises%20Setup%202.4.0%20-%20Build%20261130fn6ed0fqu-x64.exe\"]]]")
+          def valid(url):
+              try:
+                  req=urllib.request.Request(url,headers={'Range':'bytes=0-63','User-Agent':'NexusCatalog/1.0'})
+                  with urllib.request.urlopen(req,timeout=20) as r:
+                      data=r.read(64)
+                      return (r.status in (200,206) and (data.startswith(b'MZ') or data.startswith(bytes.fromhex('d0cf11e0a1b11ae1'))))
+              except Exception as e:
+                  print('Unavailable',url,str(e))
+                  return False
+          for stem,version,urls in entries:
+              path=pathlib.Path(stem+'.zip')
+              if not path.is_file(): continue
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                  good=[u for u,ok in zip(urls,pool.map(valid,urls)) if ok]
+              if not good:
+                  print('Skipped',stem)
+                  continue
+              with zipfile.ZipFile(path) as z:
+                  members={n:z.read(n) for n in z.namelist() if not n.endswith('/')}
+              jname=stem+'/'+stem+'.json'
+              metadata=json.loads(members[jname])
+              metadata['installer']['windows']=good[0] if len(good)==1 else good
+              metadata.setdefault('platformVersions',{})['windows']=version
+              metadata['platformVersions'].setdefault('ios',metadata['version'])
+              members[jname]=(json.dumps(metadata,indent=2,ensure_ascii=False)+'\n').encode()
+              out=io.BytesIO()
+              with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                  for n,data in members.items(): z.writestr(n,data)
+              with zipfile.ZipFile(out) as z:
+                  assert z.testzip() is None
+              path.write_bytes(out.getvalue())
+              print('Updated',stem)
+          PY
+      - name: Commit changed catalog archives
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- VLC.zip foobar2000.zip Qobuz.zip Plexamp.zip Moises.zip
+          if ! git diff --cached --quiet; then
+            git commit -m 'Extend music catalog with verified Windows installer endpoints'
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
