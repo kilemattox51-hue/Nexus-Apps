@@ -1,0 +1,84 @@
+name: Verify and repair final low-resolution icon
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/repair-curseforge-icon.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: nexus-catalog-integrity
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve official app artwork and verify entire catalog structure
+        run: |
+          python -m pip install --disable-pip-version-check Pillow
+          python - <<'PY'
+          import importlib.util, pathlib, io, zipfile, json, hashlib
+          from PIL import Image
+          spec=importlib.util.spec_from_file_location('audit','backend/catalog-audit.py')
+          audit=importlib.util.module_from_spec(spec);spec.loader.exec_module(audit)
+          p=pathlib.Path('CurseForge.zip')
+          report_path=pathlib.Path('backend/catalog-repair-report.json')
+          report=json.loads(report_path.read_text())
+          row=next(x for x in report['apps'] if x['file']==p.name)
+          source='https://console-apps.overwolf.com/prod/apps/cfiahnpaolfnlgaihhmobmnjdafknjnjdpdabpcm/assets/ca459e02-0bff-4a37-bb52-38ad5a68a89e.png'
+          with zipfile.ZipFile(p) as z:
+              members={n:z.read(n) for n in z.namelist() if not n.endswith('/')}
+          old=Image.open(io.BytesIO(members['CurseForge/icon.png']))
+          try:
+              _,_,_,data=audit.get(source,8*1024*1024,False)
+              with Image.open(io.BytesIO(data)) as im:
+                  im.load()
+                  rgba=im.convert('RGBA')
+              assert min(rgba.size)>=64 and min(rgba.size)>min(old.size), 'No higher-resolution official image'
+              assert max(rgba.size)<=3*min(rgba.size) and rgba.getchannel('A').getextrema()[1]>0
+              assert len(set(rgba.resize((32,32)).getdata()))>=3
+              out=io.BytesIO();rgba.save(out,format='PNG',optimize=True)
+              members['CurseForge/icon.png']=out.getvalue()
+              new=io.BytesIO()
+              with zipfile.ZipFile(new,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                  for name,data in sorted(members.items()):z.writestr(name,data)
+              with zipfile.ZipFile(new) as z:
+                  assert z.testzip() is None
+                  Image.open(io.BytesIO(z.read('CurseForge/icon.png'))).verify()
+              p.write_bytes(new.getvalue())
+              row['image']={'action':'publisher icon replaced','source':source,'size':list(rgba.size)}
+              report['summary']['publisher_icons_replaced']+=1
+              report['summary']['low_resolution_icons_remaining']=[x for x in report['summary']['low_resolution_icons_remaining'] if x!=p.name]
+              report_path.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+              print('CurseForge repaired',rgba.size)
+          except Exception as e:
+              print('Preserved original valid icon:',str(e))
+          archives=sorted(pathlib.Path('.').glob('*.zip'))
+          assert len(archives)==report['summary']['after']
+          by_name={r['file']:r for r in report['apps']}
+          assert set(by_name)=={p.name for p in archives}
+          for p in archives:
+              with zipfile.ZipFile(p) as z:
+                  assert z.testzip() is None,p.name
+                  m=json.loads(z.read(p.stem+'/'+p.stem+'.json'))
+                  assert m['icon']=='icon.png' and m['installer'],p.name
+                  actual={(k,u) for k,v in m['installer'].items() for u in ([v] if isinstance(v,str) else v)}
+                  expected={(l['os'],l['url']) for l in by_name[p.name]['retained_links']}
+                  assert actual==expected,p.name
+                  with Image.open(io.BytesIO(z.read(p.stem+'/icon.png'))) as im:
+                      assert im.format=='PNG'
+                      im.verify()
+          print('FINAL VALIDATION',len(archives),'archives',json.dumps(report['summary']))
+          PY
+      - name: Publish final icon repair
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- CurseForge.zip backend/catalog-repair-report.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Replace remaining low-resolution CurseForge icon with official artwork'
+            git push origin HEAD:main
+          fi
